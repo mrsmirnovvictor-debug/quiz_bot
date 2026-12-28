@@ -79,8 +79,8 @@ def parse_pack_source(raw: str) -> tuple[str, str]:
     return value, ""
 
 
-def days_match(days: str, weekday: int) -> bool:
-    if days == "daily":
+def days_match(days: str, weekday: int, today: str = "") -> bool:
+    if days == "daily" or (today and days == today):
         return True
     return DAY_NAMES[weekday] in days.split(",")
 
@@ -182,7 +182,7 @@ async def _announce_game_day(context, rows, now_msk, today: str) -> None:
 
     by_chat: dict[int, list] = {}
     for row in rows:
-        if days_match(row["days"], now_msk.weekday()) and row["skip_date"] != today:
+        if days_match(row["days"], now_msk.weekday(), today) and row["skip_date"] != today:
             by_chat.setdefault(row["chat_id"], []).append(row)
 
     for chat_id, slots in by_chat.items():
@@ -232,15 +232,25 @@ async def _publish_announce(context, chat_id: int, slots, now_msk, today: str) -
         except Exception:
             строки.append((row["time_msk"], "тема будет объявлена позже"))
 
+    final = await engine.to_db(db.awards_for_chat, chat_id)
+    ceremony = next((r for r in final if r["run_date"] == today and not r["done_at"]), None)
     image = _announce_image(now_msk)
     thread_id = slots[0]["thread_id"]
     base = {"chat_id": chat_id}
     if thread_id:
         base["message_thread_id"] = thread_id
 
+    def announcement(with_image=False):
+        text = texts.game_day_announce(now_msk.date(), строки, with_image=with_image)
+        if ceremony and any(row["days"] == today for row in slots):
+            return (f"🏆 Финал сезона\n\n{text}\n\n"
+                    f"🏅 {ceremony['time_msk']} — награждение по итогам сезона. "
+                    "Если последняя игра ещё идёт, начнём после её завершения.")
+        return text
+
     msg = None
     if image:
-        text = texts.game_day_announce(now_msk.date(), строки, with_image=True)
+        text = announcement(with_image=True)
         try:
             msg = await context.bot.send_photo(photo=image, caption=text, **base)
         except Exception:
@@ -248,7 +258,7 @@ async def _publish_announce(context, chat_id: int, slots, now_msk, today: str) -
             log.warning("Картинка анонса недоступна (%s), шлём текстом", image)
 
     if msg is None:
-        text = texts.game_day_announce(now_msk.date(), строки)
+        text = announcement()
         msg = await context.bot.send_message(text=text, **base)
     await engine.to_db(db.save_announcement_message, chat_id, today, msg.message_id)
     try:
@@ -274,7 +284,7 @@ async def announce_now(context, chat_id: int) -> str:
 
     rows = await engine.to_db(db.list_schedules, chat_id)
     slots = [r for r in rows if r["enabled"]
-             and days_match(r["days"], now_msk.weekday())
+             and days_match(r["days"], now_msk.weekday(), today)
              and r["skip_date"] != today]
     if not slots:
         return "❌ На сегодня автозапусков в этой группе нет — анонсировать нечего."
@@ -295,7 +305,7 @@ async def announce_now(context, chat_id: int) -> str:
 
 async def _maybe_run(context, row, now_utc, now_msk, today) -> None:
     """Проверяет один слот и при совпадении запускает квиз."""
-    if not days_match(row["days"], now_msk.weekday()):
+    if not days_match(row["days"], now_msk.weekday(), today):
         return
     if row["last_run_date"] == today or row["skip_date"] == today:
         return
