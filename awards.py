@@ -10,16 +10,19 @@
 
 import asyncio
 import logging
+import re
 from datetime import datetime, timezone
+from pathlib import Path
 
 from telegram.error import TelegramError
+from telegram import InputFile
 from telegram.ext import ContextTypes
 
 import db
 import engine
 import texts
 import themes
-from config import MSK, TIMINGS, award_photo_url
+from config import DB_PATH, MSK, TIMINGS, award_photo_url
 
 log = logging.getLogger(__name__)
 
@@ -40,14 +43,16 @@ async def _say(context, chat_id: int, thread_id: int | None, text: str, **kwargs
 
 
 async def _say_photo(context, chat_id: int, thread_id: int | None, photo: str,
-                     caption: str):
+                     caption: str, local_card: Path | None = None):
     """Карточка награждения. Недоступная ссылка не должна съесть объявление."""
     kw = dict(chat_id=chat_id, photo=photo, caption=caption)
     if thread_id:
         kw["message_thread_id"] = thread_id
     try:
+        if local_card is not None:
+            kw["photo"] = InputFile(local_card.read_bytes(), filename="award.jpg")
         return await context.bot.send_photo(**kw)
-    except TelegramError:
+    except (TelegramError, OSError):
         log.warning("Карточка %s не отправилась, объявляем текстом", photo,
                     exc_info=True)
         return await _say(context, chat_id, thread_id, caption)
@@ -99,8 +104,15 @@ async def run(context: ContextTypes.DEFAULT_TYPE, chat_id: int,
         username, сыграл, очки = зачёт[place - 1]
         реплика = texts.award_reveal(place, username, сыграл, очки)
         картинка = award_photo_url(username, place)
-        if картинка:
-            msg = await _say_photo(context, chat_id, thread_id, картинка, реплика)
+        local_card = None
+        nick = (username or "").lstrip("@").lower()
+        if name and re.fullmatch(r"[\w -]+", name) and re.fullmatch(r"[a-z0-9_]+", nick):
+            candidate = (Path(DB_PATH).parent / "award_cards" / str(chat_id)
+                         / name / f"{nick}_{place}.jpg")
+            if candidate.is_file():
+                local_card = candidate
+        if картинка or local_card:
+            msg = await _say_photo(context, chat_id, thread_id, картинка or "", реплика, local_card)
         else:
             msg = await _say(context, chat_id, thread_id, реплика)
         if place == 1:
